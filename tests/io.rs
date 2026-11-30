@@ -427,6 +427,226 @@ fn previous_chapter_track_media_data_is_removed() {
     assert_eq!(tag.chapter_track(), chapters);
 }
 
+/// Assert that the top level atom sizes add up to exactly the length of the file.
+#[track_caller]
+fn assert_top_level_atoms_fit(target_file: &str) -> Vec<(String, usize)> {
+    let data = fs::read(target_file).unwrap();
+    let mut atoms = Vec::new();
+    let mut pos = 0;
+    while pos < data.len() {
+        assert!(pos + 8 <= data.len(), "atom head at {pos} overruns file of {} bytes", data.len());
+        let len = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        let fourcc = String::from_utf8_lossy(&data[pos + 4..pos + 8]).into_owned();
+        assert!(len >= 8, "atom `{fourcc}` at {pos} has invalid size {len}");
+        assert!(
+            pos + len <= data.len(),
+            "atom `{fourcc}` at {pos} with size {len} overruns file of {} bytes",
+            data.len(),
+        );
+        atoms.push((fourcc, len));
+        pos += len;
+    }
+    atoms
+}
+
+fn read_u32(data: &[u8], pos: usize) -> u32 {
+    u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap())
+}
+
+fn write_u32(data: &mut [u8], pos: usize, value: u32) {
+    data[pos..pos + 4].copy_from_slice(&value.to_be_bytes());
+}
+
+fn mdat_atom(content: &[u8]) -> Vec<u8> {
+    let mut atom = ((content.len() + 8) as u32).to_be_bytes().to_vec();
+    atom.extend_from_slice(b"mdat");
+    atom.extend_from_slice(content);
+    atom
+}
+
+/// The `len` bytes the first chunk offset (stco) in the movie atom points at, which is the audio
+/// track of `sample-chaptered.m4a`.
+fn audio_chunk(target_file: &str, len: usize) -> Vec<u8> {
+    let data = fs::read(target_file).unwrap();
+    let mut pos = 0;
+    while &data[pos + 4..pos + 8] != b"moov" {
+        pos += read_u32(&data, pos) as usize;
+    }
+    let moov = &data[pos..pos + read_u32(&data, pos) as usize];
+    let stco = pos + moov.windows(4).position(|w| w == b"stco").unwrap();
+    let offset = read_u32(&data, stco + 12) as usize;
+    data[offset..offset + len].to_vec()
+}
+
+/// The length of the audio chunk of `sample-chaptered.m4a`.
+const AUDIO_LEN: usize = 4045 - 116;
+
+/// Rewrite the chapter track and a text field of a file that already contains a chapter track,
+/// and assert that the result is still valid and that the audio chunk is still addressable.
+/// Returns the top level atoms of the result.
+#[track_caller]
+fn rewrite_chapter_track(target_file: &str) -> Vec<(String, usize)> {
+    let audio = audio_chunk(target_file, AUDIO_LEN);
+    let mut tag = read_tag(target_file);
+    tag.set_title("rewritten");
+    *tag.chapter_track_mut() = vec![
+        Chapter::new(Duration::ZERO, "Prologue"),
+        Chapter::new(Duration::from_secs(90), "Part one"),
+        Chapter::new(Duration::from_secs(1800), "Epilogue"),
+    ];
+    write_tag(&tag, target_file);
+
+    let atoms = assert_top_level_atoms_fit(target_file);
+    assert_eq!(audio_chunk(target_file, AUDIO_LEN), audio);
+
+    let tag = read_tag(target_file);
+    assert_eq!(tag.title(), Some("rewritten"));
+    assert_eq!(
+        tag.chapter_track(),
+        [
+            Chapter::new(Duration::ZERO, "Prologue"),
+            Chapter::new(Duration::from_secs(90), "Part one"),
+            Chapter::new(Duration::from_secs(1800), "Epilogue"),
+        ],
+    );
+
+    atoms
+}
+
+#[test]
+fn rewrite_chapter_track_single_mdat() {
+    let target_file =
+        use_sample_file("files/sample-chaptered.m4a", "target/chapter_single_mdat.m4a");
+
+    let atoms = rewrite_chapter_track(target_file);
+    let fourccs: Vec<_> = atoms.iter().map(|(f, _)| f.as_str()).collect();
+    assert_eq!(fourccs, ["ftyp", "free", "mdat", "moov"]);
+}
+
+#[test]
+fn rewrite_chapter_track_trailing_empty_mdat() {
+    let target_file =
+        use_sample_file("files/sample-chaptered.m4a", "target/chapter_trailing_empty_mdat.m4a");
+
+    // insert an empty mdat between the data mdat and the moov atom
+    let data = fs::read(target_file).unwrap();
+    let atoms = assert_top_level_atoms_fit(target_file);
+    let moov_pos: usize = atoms.iter().take_while(|a| a.0 != "moov").map(|a| a.1).sum();
+    let empty_mdat = [0, 0, 0, 8, b'm', b'd', b'a', b't'];
+    fs::write(target_file, [&data[..moov_pos], &empty_mdat, &data[moov_pos..]].concat()).unwrap();
+
+    let atoms = rewrite_chapter_track(target_file);
+    let fourccs: Vec<_> = atoms.iter().map(|(f, _)| f.as_str()).collect();
+    assert_eq!(fourccs, ["ftyp", "free", "mdat", "mdat", "moov"]);
+}
+
+/// Regression guard, this passes without the multi mdat fix.
+#[test]
+fn rewrite_chapter_track_leading_empty_mdat() {
+    let target_file =
+        use_sample_file("files/sample-chaptered.m4a", "target/chapter_leading_empty_mdat.m4a");
+
+    // turn the free atom in front of the data mdat into an empty mdat, this keeps all offsets valid
+    let mut data = fs::read(target_file).unwrap();
+    assert_eq!(&data[28..36], [0, 0, 0, 8, b'f', b'r', b'e', b'e']);
+    data[32..36].copy_from_slice(b"mdat");
+    fs::write(target_file, data).unwrap();
+
+    let atoms = rewrite_chapter_track(target_file);
+    let fourccs: Vec<_> = atoms.iter().map(|(f, _)| f.as_str()).collect();
+    assert_eq!(fourccs, ["ftyp", "mdat", "mdat", "moov"]);
+}
+
+#[test]
+fn rewrite_chapter_track_audio_in_later_mdat() {
+    let target_file =
+        use_sample_file("files/sample-chaptered.m4a", "target/chapter_audio_later_mdat.m4a");
+
+    // split the data mdat into the chapter chunk and the audio chunk, the audio chunk offset moves
+    // behind the head of the second mdat
+    let mut data = fs::read(target_file).unwrap();
+    let audio = data[116..4045].to_vec();
+    assert_eq!(read_u32(&data, 4756), 116);
+    write_u32(&mut data, 4756, 124);
+    let split = [
+        &data[..36],
+        mdat_atom(&data[44..116]).as_slice(),
+        mdat_atom(&data[116..4045]).as_slice(),
+        &data[4045..],
+    ]
+    .concat();
+    fs::write(target_file, split).unwrap();
+    assert_eq!(audio_chunk(target_file, AUDIO_LEN), audio);
+
+    rewrite_chapter_track(target_file);
+    assert_eq!(audio_chunk(target_file, AUDIO_LEN), audio);
+}
+
+#[test]
+fn rewrite_chapter_track_chunks_in_three_mdats() {
+    let target_file =
+        use_sample_file("files/sample-chaptered.m4a", "target/chapter_three_mdats.m4a");
+
+    // split the chapter chunk into three chunks of one sample, each in its own mdat
+    let data = fs::read(target_file).unwrap();
+    let audio = data[116..4045].to_vec();
+    let mut moov = data[4045..].to_vec();
+    let m = |p: usize| p - 4045;
+    assert_eq!(&moov[m(5285)..m(5289)], b"stsc");
+    write_u32(&mut moov, m(5301), 1);
+    assert_eq!(&moov[m(5345)..m(5349)], b"stco");
+    write_u32(&mut moov, m(5353), 3);
+    write_u32(&mut moov, m(5357), 44);
+    // grow moov, trak, mdia, minf, stbl and stco by two chunk offsets
+    for p in [4045, 4814, 4950, 5038, 5158, 5341] {
+        let len = read_u32(&moov, m(p));
+        write_u32(&mut moov, m(p), len + 8);
+    }
+    write_u32(&mut moov, m(4756), 132);
+    let moov = [
+        &moov[..m(5361)],
+        76u32.to_be_bytes().as_slice(),
+        106u32.to_be_bytes().as_slice(),
+        &moov[m(5361)..],
+    ]
+    .concat();
+    let split = [
+        &data[..36],
+        mdat_atom(&data[44..68]).as_slice(),
+        mdat_atom(&data[68..90]).as_slice(),
+        mdat_atom(&data[90..4045]).as_slice(),
+        moov.as_slice(),
+    ]
+    .concat();
+    fs::write(target_file, split).unwrap();
+    assert_eq!(audio_chunk(target_file, AUDIO_LEN), audio);
+    assert_eq!(read_tag(target_file).chapter_track().len(), 3);
+
+    // the second rewrite removes the chunk with a 64 bit offset written by the first
+    for _ in 0..2 {
+        let atoms = rewrite_chapter_track(target_file);
+        assert_eq!(audio_chunk(target_file, AUDIO_LEN), audio);
+        assert_eq!(&atoms[2..4], [("mdat".to_string(), 8), ("mdat".to_string(), 8)]);
+    }
+}
+
+#[test]
+fn write_chapter_track_empty_chunk_outside_mdat() {
+    let target_file =
+        use_sample_file("files/sample-chaptered.m4a", "target/chapter_empty_chunk_outside.m4a");
+
+    // the chapter track has a single chunk without samples and with offset 0
+    let mut data = fs::read(target_file).unwrap();
+    write_u32(&mut data, 5301, 0);
+    write_u32(&mut data, 5357, 0);
+    fs::write(target_file, data).unwrap();
+
+    let mut tag = Userdata::default();
+    tag.chapter_track_mut().push(Chapter::new(Duration::ZERO, "new"));
+    write_tag(&tag, target_file);
+    assert_top_level_atoms_fit(target_file);
+}
+
 #[test]
 fn bench() {
     let Some(in_file) = std::env::args().skip_while(|a| a != "bench").nth(1) else {
