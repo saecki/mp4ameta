@@ -54,6 +54,8 @@ pub(crate) const SAMPLE_TABLE_TIME_TO_SAMPLE: Fourcc = Fourcc(*b"stts");
 pub(crate) const SAMPLE_TABLE_SAMPLE_DESCRIPTION: Fourcc = Fourcc(*b"stsd");
 /// (`mp4a`)
 pub(crate) const MP4_AUDIO: Fourcc = Fourcc(*b"mp4a");
+/// (`alac`) Apple Lossless sample entry and codec configuration.
+pub(crate) const APPLE_LOSSLESS: Fourcc = Fourcc(*b"alac");
 /// (`text`)
 pub(crate) const TEXT_MEDIA: Fourcc = Fourcc(*b"text");
 /// (`esds`)

@@ -1,11 +1,12 @@
 use super::*;
+use crate::SampleRate;
 
 pub const HEADER_SIZE: u64 = 8;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stsd {
     pub state: State,
-    pub mp4a: Option<Mp4a>,
+    pub audio: Option<AudioInfo>,
     pub text: Option<Text>,
 }
 
@@ -40,7 +41,22 @@ impl ParseAtom for Stsd {
             let head = head::parse(reader, remaining_bytes)?;
 
             match head.fourcc() {
-                MP4_AUDIO if !cfg.write => stsd.mp4a = Some(Mp4a::parse(reader, cfg, head.size())?),
+                MP4_AUDIO if !cfg.write => {
+                    let mp4a = Mp4a::parse(reader, cfg, head.size())?;
+                    stsd.audio = Some(AudioInfo {
+                        channel_config: mp4a.channel_config,
+                        sample_rate: mp4a.sample_rate,
+                        max_bitrate: mp4a.max_bitrate,
+                        avg_bitrate: mp4a.avg_bitrate,
+                        ..Default::default()
+                    });
+                }
+                APPLE_LOSSLESS if !cfg.write => {
+                    if let Some(rate) = alac_sample_rate(reader, head.content_len())? {
+                        stsd.audio =
+                            Some(AudioInfo { sample_rate: Some(rate), ..Default::default() });
+                    }
+                }
                 TEXT_MEDIA if cfg.write => stsd.text = Some(Text::parse(reader, cfg, head.size())?),
                 _ => reader.skip(head.content_len() as i64)?,
             }
@@ -50,6 +66,44 @@ impl ParseAtom for Stsd {
 
         Ok(stsd)
     }
+}
+
+// The sample entry's 16.16 rate cannot represent high sample rates. Read the
+// full 32-bit value from ALACSpecificConfig in the nested alac atom instead.
+fn alac_sample_rate(
+    reader: &mut (impl Read + Seek),
+    len: u64,
+) -> crate::Result<Option<SampleRate>> {
+    if len < mp4a::HEADER_SIZE {
+        reader.skip(len as i64)?;
+        return Ok(None);
+    }
+    reader.skip(8)?; // reserved and data reference index
+    let header_len = match reader.read_be_u16()? {
+        0 => mp4a::HEADER_SIZE,
+        1 if len >= mp4a::HEADER_SIZE + 16 => mp4a::HEADER_SIZE + 16,
+        _ => len,
+    };
+    reader.skip((header_len - 10) as i64)?;
+
+    let mut remaining = len - header_len;
+    while remaining >= Head::NORMAL_SIZE {
+        let head = head::parse(reader, remaining)?;
+        remaining -= head.len();
+        if head.fourcc() == APPLE_LOSSLESS && head.content_len() >= 28 {
+            let (version, _) = head::parse_full(reader)?;
+            reader.skip(20)?; // ALACSpecificConfig fields before sampleRate
+            let hz = reader.read_be_u32()?;
+            reader.skip((head.content_len() - 28 + remaining) as i64)?;
+            if version == 0 {
+                return Ok(SampleRate::from_hz(hz));
+            }
+            return Ok(None);
+        }
+        reader.skip(head.content_len() as i64)?;
+    }
+    reader.skip(remaining as i64)?;
+    Ok(None)
 }
 
 impl AtomSize for Stsd {
@@ -84,5 +138,45 @@ impl LeafAtomCollectChanges for Stsd {
 
     fn atom_ref(&self) -> AtomRef<'_> {
         AtomRef::Stsd(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_rate(hz: u32, version: u16, config_len: usize) -> Option<SampleRate> {
+        let mut entry = vec![0; if version == 1 { 44 } else { 28 }];
+        entry[8..10].copy_from_slice(&version.to_be_bytes());
+        entry.extend_from_slice(b"\0\0\0\x08free");
+        entry.extend_from_slice(&(8 + config_len as u32).to_be_bytes());
+        entry.extend_from_slice(b"alac");
+        let mut config = [0; 28];
+        config[24..].copy_from_slice(&hz.to_be_bytes());
+        entry.extend_from_slice(&config[..config_len]);
+        entry.extend_from_slice(b"\0\0\0\x08free");
+
+        let mut data = Vec::new();
+        data.extend_from_slice(&(24 + entry.len() as u32).to_be_bytes());
+        data.extend_from_slice(b"stsd");
+        data.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        data.extend_from_slice(&(8 + entry.len() as u32).to_be_bytes());
+        data.extend_from_slice(b"alac");
+        data.extend_from_slice(&entry);
+        let len = data.len() as u64;
+        let mut reader = Cursor::new(data);
+        let cfg = ParseConfig { cfg: &ReadConfig::DEFAULT, write: false };
+        let head = head::parse(&mut reader, len).unwrap();
+        let stsd = Stsd::parse(&mut reader, &cfg, head.size()).unwrap();
+        assert_eq!(reader.position(), len);
+        stsd.audio.and_then(|i| i.sample_rate)
+    }
+
+    #[test]
+    fn alac_rates() {
+        assert_eq!(read_rate(44100, 0, 28), Some(SampleRate::Hz44100));
+        assert_eq!(read_rate(96000, 1, 28), Some(SampleRate::Hz96000));
+        assert_eq!(read_rate(192000, 0, 28), None);
+        assert_eq!(read_rate(44100, 0, 24), None);
     }
 }

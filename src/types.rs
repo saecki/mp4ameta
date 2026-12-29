@@ -235,6 +235,12 @@ impl SampleRate {
     const HZ_8000: u8 = Self::Hz8000 as u8;
     const HZ_7350: u8 = Self::Hz7350 as u8;
 
+    pub(crate) fn from_hz(hz: u32) -> Option<Self> {
+        (Self::HZ_96000..=Self::HZ_7350)
+            .filter_map(|index| Self::try_from(index).ok())
+            .find(|rate| rate.hz() == hz)
+    }
+
     /// Returns the sample rate in Hz.
     pub const fn hz(&self) -> u32 {
         match self {
