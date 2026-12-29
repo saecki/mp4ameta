@@ -23,6 +23,8 @@
 //! │           ├─ stsd
 //! │           │  ├─ mp4a
 //! │           │  │  └─ esds
+//! │           │  ├─ alac
+//! │           │  │  └─ alac
 //! │           │  └─ text
 //! │           ├─ stts
 //! │           ├─ stsc
@@ -467,22 +469,15 @@ pub(crate) fn read_tag(reader: &mut (impl Read + Seek), cfg: &ReadConfig) -> cra
         }
     }
 
-    let mut info = AudioInfo { duration, ..Default::default() };
+    let mut info = AudioInfo::default();
     if cfg.read_audio_info {
-        let mp4a = moov.trak.into_iter().find_map(|trak| {
-            trak.mdia
-                .and_then(|a| a.minf)
-                .and_then(|a| a.stbl)
-                .and_then(|a| a.stsd)
-                .and_then(|a| a.mp4a)
-        });
-        if let Some(i) = mp4a {
-            info.channel_config = i.channel_config;
-            info.sample_rate = i.sample_rate;
-            info.max_bitrate = i.max_bitrate;
-            info.avg_bitrate = i.avg_bitrate;
-        }
+        info = moov
+            .trak
+            .into_iter()
+            .find_map(|trak| trak.mdia?.minf?.stbl?.stsd?.audio)
+            .unwrap_or_default();
     }
+    info.duration = duration;
 
     let userdata = Userdata { meta_items, chapter_list, chapter_track };
     Ok(Tag { ftyp: ftyp.string, info, userdata })
